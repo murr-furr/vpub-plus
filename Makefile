@@ -2,10 +2,14 @@ IMAGE ?= hugmouse/vpub-plus:latest
 PLATFORMS ?= linux/amd64,linux/arm/v7,linux/arm64
 BUILDER ?= vpub-builder
 
-.PHONY: build builder image scan
+.PHONY: build bench builder image scan
 
 build:
 	go build -o bin/vpub main.go
+
+# Run the Go benchmarks (also used by the CodSpeed CI workflow)
+bench:
+	go test -run '^$$' -bench . ./...
 
 # The default "docker" driver supports neither multi-platform builds nor
 # attestations with the classic image store. Using dedicated here
