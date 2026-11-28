@@ -108,9 +108,17 @@ func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
 	)
 	ast := parser.Parse(inputBytes)
 	var rendered bytes.Buffer
-	if len(inputBytes) <= 1<<30 {
-		rendered.Grow(len(inputBytes) * 2)
+	// Cap pre-allocation at 1 MiB: doubling a huge input would amplify memory
+	// use and can overflow int on 32-bit builds. The multiplication only runs
+	// for inputs up to half the cap, so it is overflow-safe on every platform.
+	const maxPrealloc = 1 << 20
+	prealloc := len(inputBytes)
+	if prealloc <= maxPrealloc/2 {
+		prealloc *= 2
+	} else if prealloc > maxPrealloc {
+		prealloc = maxPrealloc
 	}
+	rendered.Grow(prealloc)
 	proxy.RenderHeader(&rendered, ast)
 	ast.Walk(func(node *blackfriday.Node, entering bool) blackfriday.WalkStatus {
 		return proxy.RenderNode(&rendered, node, entering)

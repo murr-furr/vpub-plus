@@ -15,4 +15,7 @@ var goldenConvertOutputs = map[string]string{
 	"unicode": "<h1>Héllo 🎉 <strong>世界</strong></h1>\n\n<p>Some – text &amp; </p>\n",
 	"code": "<pre><code>func main(){ println(&#34;&lt;x&gt;&#34;) }\n</code></pre>\n\n<p><code>inline &lt;b&gt;x&lt;/b&gt;</code></p>\n",
 	"htmlcomment": "<p>text  more</p>\n\n<hr/>\n",
+	"jshref":      "<p>click</p>\n",
+	"imgonerror":  "<p><img src=\"https://example.com/x.png\" alt=\"x\"></p>\n",
+	"svgstyle":    "<p>x</p>\n",
 }
