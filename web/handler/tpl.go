@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"container/list"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -13,12 +14,13 @@ import (
 	jsEmbed "vpub/assets/js"
 	"vpub/web/handler/request"
 	"vpub/web/session"
-
 )
 
-// views keeps the parsed (but never executed) templates. It is replaced as a
-// whole by initTpl so that the most recently initialised handler wins, as it
-// did before the per-user template cache was introduced.
+// views holds the fallback templates used when no per-user variant is
+// available. They are deliberately distinct from the clone prototypes in
+// activeTpl, because html/template cannot Clone a template after execution.
+// views is replaced as a whole by initTpl so that the most recently
+// initialised handler wins, as it did before the per-user cache was introduced.
 var views = make(map[string]*template.Template)
 
 type View struct {
@@ -32,14 +34,33 @@ type View struct {
 // template funcs that depend on the request (hasPermission and logged) only
 // depend on user.Name, so a template is specialised once per name instead of
 // calling Funcs on every render.
+//
+// byUser doubles as the LRU index: its values are list elements whose front is
+// the most recently used variant and whose back is the least recently used one.
 type tplVariants struct {
 	prototypes map[string]*template.Template
 	mu         sync.RWMutex
-	byUser     map[string]*template.Template
+	byUser     map[string]*list.Element
+	lru        *list.List
+}
+
+type tplVariantEntry struct {
+	key string
+	tpl *template.Template
+}
+
+func newTplVariants(prototypes map[string]*template.Template) *tplVariants {
+	return &tplVariants{
+		prototypes: prototypes,
+		byUser:     make(map[string]*list.Element, 4),
+		lru:        list.New(),
+	}
 }
 
 // Bound the number of specialised templates: a forum can have many users, and
-// each clone carries its own copy of the parse trees.
+// each clone carries its own copy of the parse trees. The cap is shared by all
+// templates, so variants are evicted individually rather than clearing every
+// variant whenever the cap is reached.
 const maxTplVariants = 256
 
 var activeTpl atomic.Pointer[tplVariants]
@@ -179,6 +200,32 @@ func (c *timeAgoCache) ago(t time.Time) string {
 	return text
 }
 
+// Pure formatting helpers shared by the template funcs and their caches.
+func formatProxyURL(raw string) string {
+	return "/image-proxy?url=" + url.QueryEscape(raw)
+}
+
+func formatISO8601(t time.Time) string {
+	return t.Format("2006-01-02")
+}
+
+func formatISO8601Time(t time.Time) string {
+	return t.Format("2006-01-02 15:04:05")
+}
+
+func formatHumanizeBytes(b int) string {
+	const unit = 1024
+	if b < unit {
+		return strconv.Itoa(b) + " B"
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
 func NewView(w http.ResponseWriter, r *http.Request, tpl string) View {
 	params := make(map[string]interface{}, 12)
 	csrfToken := request.GetCSRFTokenContextKey(r)
@@ -222,9 +269,15 @@ func userTemplate(name, userName string) *template.Template {
 	}
 	key := name + "\x00" + userName
 	state.mu.RLock()
-	tpl := state.byUser[key]
+	elem := state.byUser[key]
 	state.mu.RUnlock()
-	if tpl != nil {
+	if elem != nil {
+		tpl := elem.Value.(*tplVariantEntry).tpl
+		// MoveToFront is a no-op if another goroutine evicted the element
+		// between the read and write locks.
+		state.mu.Lock()
+		state.lru.MoveToFront(elem)
+		state.mu.Unlock()
 		return tpl
 	}
 	prototype := state.prototypes[name]
@@ -245,10 +298,19 @@ func userTemplate(name, userName string) *template.Template {
 		},
 	})
 	state.mu.Lock()
-	if len(state.byUser) >= maxTplVariants {
-		state.byUser = make(map[string]*template.Template, maxTplVariants)
+	if existing := state.byUser[key]; existing != nil {
+		// Another goroutine populated the same variant while we were cloning.
+		state.lru.MoveToFront(existing)
+		state.mu.Unlock()
+		return existing.Value.(*tplVariantEntry).tpl
 	}
-	state.byUser[key] = tpl
+	elem = state.lru.PushFront(&tplVariantEntry{key: key, tpl: tpl})
+	state.byUser[key] = elem
+	for state.lru.Len() > maxTplVariants {
+		oldest := state.lru.Back()
+		delete(state.byUser, oldest.Value.(*tplVariantEntry).key)
+		state.lru.Remove(oldest)
+	}
 	state.mu.Unlock()
 	return tpl
 }
@@ -275,15 +337,10 @@ func (h *Handler) initTpl() {
 	commonTemplates := commonBuilder.String()
 	scripts := scriptFiles()
 
-	proxyCache := newStringCache(func(raw string) string {
-		return "/image-proxy?url=" + url.QueryEscape(raw)
-	})
-	dateCache := newStringCache(func(t time.Time) string {
-		return t.Format("2006-01-02")
-	})
-	dateTimeCache := newStringCache(func(t time.Time) string {
-		return t.Format("2006-01-02 15:04:05")
-	})
+	proxyCache := newStringCache(formatProxyURL)
+	dateCache := newStringCache(formatISO8601)
+	dateTimeCache := newStringCache(formatISO8601Time)
+	bytesCache := newStringCache(formatHumanizeBytes)
 	agoCache := &timeAgoCache{entries: make(map[time.Time]agoEntry, 64)}
 
 	prototypes := make(map[string]*template.Template, len(TplMap))
@@ -342,27 +399,19 @@ func (h *Handler) initTpl() {
 				return proxyCache.get(urlToProxy)
 			},
 			"humanizeBytes": func(b int) string {
-				const unit = 1024
-				if b < unit {
-					return strconv.Itoa(b) + " B"
-				}
-				div, exp := int64(unit), 0
-				for n := b / unit; n >= unit; n /= unit {
-					div *= unit
-					exp++
-				}
-				return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
+				return bytesCache.get(b)
 			},
 		}).Parse(commonTemplates + content))
+		// Clone before anything can execute the parsed template. html/template
+		// refuses to Clone a template after it has been executed (it sets
+		// escapeErr on execution), so the clone source must never double as
+		// the fallback view that Render executes.
 		prototype, err := base.Clone()
 		if err != nil {
 			panic(err)
 		}
 		prototypes[name] = prototype
-		views[name] = prototype
+		views[name] = base
 	}
-	activeTpl.Store(&tplVariants{
-		prototypes: prototypes,
-		byUser:     make(map[string]*template.Template, 4),
-	})
+	activeTpl.Store(newTplVariants(prototypes))
 }
