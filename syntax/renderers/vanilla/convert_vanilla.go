@@ -4,7 +4,6 @@ import (
 	"html"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 	"vpub/syntax"
 )
 
@@ -15,45 +14,13 @@ func (v *VanillaRenderer) Name() string {
 }
 
 var urlRegexp = regexp.MustCompile(`https?://(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_+.~#?&/=]*)`)
-
-// nextTableSeparator implements the regexp `(:?-.-+:?)` used to detect table
-// header separators and alignment columns (leftmost match, greedy `-+`).
-func nextTableSeparator(s string, from int) (match string, next int, ok bool) {
-	for i := from; i < len(s); {
-		p := i
-		if s[p] == ':' {
-			p++
-		}
-		if p >= len(s) || s[p] != '-' {
-			// Backtrack the optional colon.
-			p = i
-			if p >= len(s) || s[p] != '-' {
-				i++
-				continue
-			}
-		}
-		// `.` consumes exactly one rune (lines contain no '\n').
-		if p+1 >= len(s) {
-			i++
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[p+1:])
-		q := p + 1 + size
-		if q >= len(s) || s[q] != '-' {
-			i++
-			continue
-		}
-		for q < len(s) && s[q] == '-' {
-			q++
-		}
-		end := q
-		if end < len(s) && s[end] == ':' {
-			end++
-		}
-		return s[i:end], end, true
-	}
-	return "", from, false
-}
+var imgRegexp = regexp.MustCompile(`!\[(.*?)]\((.*?)\)`)
+var linkRegexp = regexp.MustCompile(`\[(.*?)]\((.*?)\)`)
+var boldRegexp = regexp.MustCompile(`\*\*(.*?)\*\*`)
+var italicsRegexp = regexp.MustCompile(`\*(.*?)\*`)
+var codeRegexp = regexp.MustCompile("`(.*)`")
+var strikethroughRegexp = regexp.MustCompile(`~~(.*?)~~`)
+var tableSeparator = regexp.MustCompile(`(:?-.-+:?)`)
 
 func (v *VanillaRenderer) sanitize(input string) string {
 	return html.EscapeString(input)
@@ -83,95 +50,31 @@ func tableLikeHeader(l string) bool {
 	return n >= 5 && l[0] == '|' && l[n-1] == '|' && isTableSpace(l[1]) && isTableSpace(l[n-2])
 }
 
-// bracketMatch is a match of the original `\[(.*?)]\((.*?)\)` regexp.
-type bracketMatch struct {
-	end      int // end of the whole match
-	g1s, g1e int // first capture group (link text / alt text)
-	g2s, g2e int // second capture group (href)
-}
-
-// findBracketMatch implements the leftmost, non-greedy match of
-// `\[(.*?)]\((.*?)\)`, optionally prefixed by "!" for images. It scans the
-// same way as the regexp engine: try each ']' whose next byte is '(' and take
-// the first ')' after it, backtracking to a later ']' if needed.
-func findBracketMatch(s string, i, prefixLen int) (bracketMatch, bool) {
-	for k := i + prefixLen; k < len(s); k++ {
-		if s[k] != ']' || k+1 >= len(s) || s[k+1] != '(' {
-			continue
-		}
-		rel := strings.IndexByte(s[k+2:], ')')
-		if rel < 0 {
-			continue
-		}
-		end := k + 2 + rel
-		return bracketMatch{end: end + 1, g1s: i + prefixLen, g1e: k, g2s: k + 2, g2e: end}, true
-	}
-	return bracketMatch{}, false
-}
-
-// hasBracketMatch reports whether the raw input contains image or link syntax,
-// matching the original imgRegexp.MatchString || linkRegexp.MatchString guard.
-func hasBracketMatch(s string) bool {
-	for i := 0; i < len(s); i++ {
-		var prefixLen int
-		switch {
-		case s[i] == '[':
-			prefixLen = 1
-		case s[i] == '!' && i+1 < len(s) && s[i+1] == '[':
-			prefixLen = 2
-		default:
-			continue
-		}
-		if _, ok := findBracketMatch(s, i, prefixLen); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (v *VanillaRenderer) processLinks(input string) string {
 	sane := html.EscapeString(input)
-
-	if hasBracketMatch(input) {
-		// Images are matched against the raw input but replaced in the escaped
-		// string, keeping the raw (unescaped) URL and alt text.
-		if strings.Contains(input, "![") {
-			orig := input
-			for i := 0; i+1 < len(orig); i++ {
-				if orig[i] != '!' || orig[i+1] != '[' {
-					continue
-				}
-				m, ok := findBracketMatch(orig, i, 2)
-				if !ok {
-					continue
-				}
-				sane = strings.Replace(sane, orig[i:m.end], "<img src=\""+syntax.ImageProxyURLBase+orig[m.g2s:m.g2e]+"\" alt=\""+orig[m.g1s:m.g1e]+"\"/>", 1)
-				i = m.end - 1
-			}
+	// Keep the original guard, match/replace order and strings.Replace(..., 1)
+	// semantics: images are matched on the raw input and replaced in the
+	// escaped string, links are matched on the escaped string afterwards, and
+	// bare URLs are only handled when neither image nor link syntax is present.
+	// FindAllStringSubmatchIndex performs a single pass over the input instead
+	// of repeatedly rescanning the suffix for every candidate bracket.
+	if imgRegexp.MatchString(input) || linkRegexp.MatchString(input) {
+		for _, m := range imgRegexp.FindAllStringSubmatchIndex(input, -1) {
+			sane = strings.Replace(sane, input[m[0]:m[1]],
+				"<img src=\""+syntax.ImageProxyURLBase+input[m[4]:m[5]]+"\" alt=\""+input[m[2]:m[3]]+"\"/>", 1)
 		}
-		// Links are matched against the already-escaped (and image-replaced)
-		// string, exactly as before.
-		if strings.Contains(sane, "[") {
-			origSane := sane
-			for i := 0; i < len(origSane); i++ {
-				if origSane[i] != '[' {
-					continue
-				}
-				m, ok := findBracketMatch(origSane, i, 1)
-				if !ok {
-					continue
-				}
-				if allowedHref(origSane[m.g2s:m.g2e]) {
-					sane = strings.Replace(sane, origSane[i:m.end], "<a href=\""+origSane[m.g2s:m.g2e]+"\" target=\"_blank\">"+origSane[m.g1s:m.g1e]+"</a>", 1)
-				}
-				i = m.end - 1
+		origSane := sane
+		for _, m := range linkRegexp.FindAllStringSubmatchIndex(origSane, -1) {
+			href := origSane[m[4]:m[5]]
+			if !allowedHref(href) {
+				continue
 			}
+			sane = strings.Replace(sane, origSane[m[0]:m[1]],
+				"<a href=\""+href+"\" target=\"_blank\">"+origSane[m[2]:m[3]]+"</a>", 1)
 		}
-	} else if strings.Contains(input, "http") {
-		// Bare URLs are only processed when no image or link syntax is present.
-		orig := input
-		for _, m := range urlRegexp.FindAllStringSubmatchIndex(orig, -1) {
-			url := orig[m[0]:m[1]]
+	} else if urlRegexp.MatchString(input) {
+		for _, m := range urlRegexp.FindAllStringSubmatchIndex(input, -1) {
+			url := input[m[0]:m[1]]
 			sane = strings.Replace(sane, url, "<a href=\""+url+"\" target=\"_blank\">"+url+"</a>", 1)
 		}
 	}
@@ -179,75 +82,45 @@ func (v *VanillaRenderer) processLinks(input string) string {
 }
 
 func (v *VanillaRenderer) processBold(input string) string {
-	if !strings.Contains(input, "**") {
+	if !boldRegexp.MatchString(input) {
 		return input
 	}
 	orig := input
-	for i := 0; i+2 < len(orig); i++ {
-		if orig[i] != '*' || orig[i+1] != '*' {
-			continue
-		}
-		j := strings.Index(orig[i+2:], "**")
-		if j < 0 {
-			continue
-		}
-		j += i + 2
-		input = strings.Replace(input, orig[i:j+2], "<b>"+orig[i+2:j]+"</b>", 1)
-		i = j + 1
+	for _, m := range boldRegexp.FindAllStringSubmatchIndex(orig, -1) {
+		input = strings.Replace(input, orig[m[0]:m[1]], "<b>"+orig[m[2]:m[3]]+"</b>", 1)
 	}
 	return input
 }
 
 func (v *VanillaRenderer) processItalics(input string) string {
-	if !strings.Contains(input, "*") {
+	if !italicsRegexp.MatchString(input) {
 		return input
 	}
 	orig := input
-	for i := 0; i < len(orig); i++ {
-		if orig[i] != '*' {
-			continue
-		}
-		j := strings.IndexByte(orig[i+1:], '*')
-		if j < 0 {
-			continue
-		}
-		j += i + 1
-		input = strings.Replace(input, orig[i:j+1], "<i>"+orig[i+1:j]+"</i>", 1)
-		i = j
+	for _, m := range italicsRegexp.FindAllStringSubmatchIndex(orig, -1) {
+		input = strings.Replace(input, orig[m[0]:m[1]], "<i>"+orig[m[2]:m[3]]+"</i>", 1)
 	}
 	return input
 }
 
 func (v *VanillaRenderer) processCode(input string) string {
-	if !strings.Contains(input, "`") {
+	if !codeRegexp.MatchString(input) {
 		return input
 	}
 	orig := input
-	// The greedy `.*` makes the match run from the first backtick to the
-	// last one on the line.
-	first := strings.IndexByte(orig, '`')
-	if last := strings.LastIndexByte(orig, '`'); last > first {
-		input = strings.Replace(input, orig[first:last+1], "<code>"+orig[first+1:last]+"</code>", 1)
+	for _, m := range codeRegexp.FindAllStringSubmatchIndex(orig, -1) {
+		input = strings.Replace(input, orig[m[0]:m[1]], "<code>"+orig[m[2]:m[3]]+"</code>", 1)
 	}
 	return input
 }
 
 func (v *VanillaRenderer) processStrikethrough(input string) string {
-	if !strings.Contains(input, "~~") {
+	if !strikethroughRegexp.MatchString(input) {
 		return input
 	}
 	orig := input
-	for i := 0; i+2 < len(orig); i++ {
-		if orig[i] != '~' || orig[i+1] != '~' {
-			continue
-		}
-		j := strings.Index(orig[i+2:], "~~")
-		if j < 0 {
-			continue
-		}
-		j += i + 2
-		input = strings.Replace(input, orig[i:j+2], "<s>"+orig[i+2:j]+"</s>", 1)
-		i = j + 1
+	for _, m := range strikethroughRegexp.FindAllStringSubmatchIndex(orig, -1) {
+		input = strings.Replace(input, orig[m[0]:m[1]], "<s>"+orig[m[2]:m[3]]+"</s>", 1)
 	}
 	return input
 }
@@ -409,18 +282,14 @@ func (v *VanillaRenderer) Convert(gmi string, wrap bool) string {
 		case tableMode:
 			tmpIsThisAHeaderSeparator := false
 			// Remembering what rows should be centered or right aligned
-			for i, pos := 0, 0; ; i++ {
-				match, next, ok := nextTableSeparator(l, pos)
-				if !ok {
-					break
-				}
+			for i, m := range tableSeparator.FindAllStringSubmatchIndex(l, -1) {
+				match := l[m[0]:m[1]]
 				tmpIsThisAHeaderSeparator = true
 				if match[0] == ':' && match[len(match)-2:] == "-:" {
 					tableCenteredRows = append(tableCenteredRows, i)
 				} else if match[0] == '-' && match[len(match)-2:] == "-:" {
 					tableRightAlignedRows = append(tableRightAlignedRows, i)
 				}
-				pos = next
 			}
 
 			if !tableHeaderAlreadyBuilt {
