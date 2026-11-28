@@ -1,0 +1,28 @@
+name: CodSpeed
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  # Allows CodSpeed to trigger backtest performance analysis
+  # to generate initial data on the default branch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC authentication with CodSpeed
+
+jobs:
+  benchmarks:
+    name: Run benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run the benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: walltime
+          run: make bench

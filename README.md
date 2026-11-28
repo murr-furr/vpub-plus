@@ -1,5 +1,7 @@
 # vpub-plus
 
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/murr-furr/vpub-plus?utm_source=badge)
+
 Forum written in Go, fork of [vpub](https://sr.ht/~m15o/vpub/) with a lot of small additions.
 
 ## Examples
@@ -28,6 +30,10 @@ See installation instructions on the forum itself: https://vpub.mysh.dev/topics/
 If you want to run it from binary and with Supabase: https://vpub.mysh.dev/topics/5
 
 Looking for installation instructions of original vpub? You can use this tutorial: https://vpub.mysh.dev/topics/7
+
+## Benchmarks
+
+Run the Go benchmarks (post rendering, topic page rendering, image proxy) with `make bench`. They also run in CI with [CodSpeed](https://app.codspeed.io/murr-furr/vpub-plus) on every pull request and push to `master`.
 
 ## Screenshots and Features
 
