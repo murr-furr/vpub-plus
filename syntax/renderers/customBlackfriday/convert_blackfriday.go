@@ -9,9 +9,8 @@
 package customBlackfriday
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"io"
 	"net/url"
 	"strings"
@@ -25,6 +24,11 @@ import (
 
 const cacheTTL = 5 * time.Minute
 const cleanupInterval = 1 * time.Minute
+
+// ugcPolicy is constructed once at package initialization: bluemonday explicitly
+// documents that a constructed Policy is safe for concurrent SanitizeBytes calls,
+// while constructing it on every conversion is expensive.
+var ugcPolicy = bluemonday.UGCPolicy()
 
 var rendererCache sync.Map
 
@@ -66,19 +70,19 @@ func (r *imageProxyRenderer) RenderNode(w io.Writer, node *blackfriday.Node, ent
 	if node.Type == blackfriday.Image && entering {
 		originalURL := string(node.Destination)
 		escapedURL := url.QueryEscape(originalURL)
-		node.Destination = fmt.Appendf(nil, "%s%s", syntax.ImageProxyURLBase, escapedURL)
+		dst := make([]byte, 0, len(syntax.ImageProxyURLBase)+len(escapedURL))
+		dst = append(dst, syntax.ImageProxyURLBase...)
+		node.Destination = append(dst, escapedURL...)
 	}
 	return r.Renderer.RenderNode(w, node, entering)
 }
 
 func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
-	h := sha256.New()
-	if _, err := h.Write([]byte(gmiContent)); err != nil {
-		return fmt.Errorf("SHA-256 hash error: %w", err).Error()
-	}
-	sum := h.Sum(nil)
-
-	cacheKey := hex.EncodeToString(sum)
+	// sha256.Sum256 never fails, and the raw digest is a perfectly good cache
+	// key: hashing it to hex again only adds work and allocations.
+	inputBytes := []byte(gmiContent)
+	sum := sha256.Sum256(inputBytes)
+	cacheKey := string(sum[:])
 
 	if cached, ok := rendererCache.Load(cacheKey); ok {
 		entry := cached.(cacheEntry)
@@ -87,25 +91,47 @@ func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
 		}
 	}
 
-	input := strings.ReplaceAll(gmiContent, "\r\n", "\n")
+	if strings.Contains(gmiContent, "\r\n") {
+		inputBytes = []byte(strings.ReplaceAll(gmiContent, "\r\n", "\n"))
+	}
 	params := blackfriday.HTMLRendererParameters{
 		Flags: blackfriday.CommonHTMLFlags,
 	}
 	base := blackfriday.NewHTMLRenderer(params)
 	proxy := &imageProxyRenderer{Renderer: base}
 
-	unsafe := blackfriday.Run(
-		[]byte(input),
+	// This mirrors blackfriday.Run, but avoids the throwaway HTML renderer that
+	// Run creates before applying WithRenderer, and pre-sizes the output buffer.
+	parser := blackfriday.New(
 		blackfriday.WithRenderer(proxy),
 		blackfriday.WithExtensions(blackfriday.CommonExtensions),
 	)
-	safe := bluemonday.UGCPolicy().SanitizeBytes(unsafe)
+	ast := parser.Parse(inputBytes)
+	var rendered bytes.Buffer
+	// Cap pre-allocation at 1 MiB: doubling a huge input would amplify memory
+	// use and can overflow int on 32-bit builds. The multiplication only runs
+	// for inputs up to half the cap, so it is overflow-safe on every platform.
+	const maxPrealloc = 1 << 20
+	prealloc := len(inputBytes)
+	if prealloc <= maxPrealloc/2 {
+		prealloc *= 2
+	} else if prealloc > maxPrealloc {
+		prealloc = maxPrealloc
+	}
+	rendered.Grow(prealloc)
+	proxy.RenderHeader(&rendered, ast)
+	ast.Walk(func(node *blackfriday.Node, entering bool) blackfriday.WalkStatus {
+		return proxy.RenderNode(&rendered, node, entering)
+	})
+	proxy.RenderFooter(&rendered, ast)
+
+	result := string(ugcPolicy.SanitizeBytes(rendered.Bytes()))
 
 	rendererCache.Store(cacheKey, cacheEntry{
-		data:      string(safe),
+		data:      result,
 		timestamp: time.Now(),
 	})
-	return string(safe)
+	return result
 }
 
 func (b *BlackfridayRenderer) Name() string {
