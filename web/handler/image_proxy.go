@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 	"vpub/web/handler/request"
 )
@@ -17,7 +19,19 @@ func validateImageProxyURL(u *url.URL) error {
 		return fmt.Errorf("invalid image proxy URL")
 	}
 
-	ips, err := net.LookupIP(u.Hostname())
+	host := u.Hostname()
+	// A literal IP never needs a resolver round-trip. LookupIP would parse it
+	// and hand back the same address, so handle it directly. Hostnames (and
+	// unusual forms such as scoped addresses that ParseIP cannot parse) still
+	// go through the resolver exactly as before.
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			return fmt.Errorf("image proxy URL resolves to private IP")
+		}
+		return nil
+	}
+
+	ips, err := net.LookupIP(host)
 	if err != nil {
 		return err
 	}
@@ -29,6 +43,98 @@ func validateImageProxyURL(u *url.URL) error {
 	}
 
 	return nil
+}
+
+// imageProxyURLParam returns the "url" query parameter.
+//
+// The common case is a single, plain "url=" parameter. Decoding just that
+// value avoids building the whole url.Values map that URL.Query allocates.
+// Anything else (extra parameters, semicolons, malformed escapes, encoded
+// keys, ...) falls back to the original Query().Get so the parsing semantics
+// stay identical.
+func imageProxyURLParam(u *url.URL) string {
+	const prefix = "url="
+	raw := u.RawQuery
+	if strings.HasPrefix(raw, prefix) && !strings.ContainsAny(raw, "&;") {
+		if value, err := url.QueryUnescape(raw[len(prefix):]); err == nil {
+			return value
+		}
+	}
+	return u.Query().Get("url")
+}
+
+// safeProxyURLChars reports whether every byte in s is left unescaped by
+// net/url when it re-renders that component. It is deliberately conservative:
+// anything unusual takes the slow path through URL.String.
+func safeProxyURLChars(s string, allowColon bool) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+			continue
+		}
+		switch c {
+		case '-', '_', '.', '~', '$', '&', '+', ',', ';', '=':
+			continue
+		case ':':
+			if allowColon {
+				continue
+			}
+		case '[', ']':
+			if allowColon {
+				// Only hosts may contain literal IPv6 brackets.
+				continue
+			}
+		case '/', '@':
+			if !allowColon {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// canonicalImageProxyURL returns the same string that parsedURL.String() would
+// return, but without allocating when the parsed URL is already in canonical
+// form. Non-canonical URLs are rendered by URL.String as before, so cache keys
+// and outgoing request URLs are unchanged.
+func canonicalImageProxyURL(rawURL string, parsedURL *url.URL) string {
+	scheme := parsedURL.Scheme
+	prefixLen := len(scheme) + len("://")
+	canonicalScheme := len(rawURL) >= prefixLen &&
+		rawURL[:len(scheme)] == scheme && rawURL[len(scheme):prefixLen] == "://" &&
+		// URL.String drops a trailing '#' with an empty fragment.
+		rawURL[len(rawURL)-1] != '#'
+	// Percent escapes in the authority are decoded by url.Parse into Host and
+	// may be rendered back differently, so let URL.String handle those.
+	hostEnd := len(rawURL)
+	for i := prefixLen; i < hostEnd; i++ {
+		if c := rawURL[i]; c == '/' || c == '?' || c == '#' {
+			hostEnd = i
+			break
+		}
+	}
+	if strings.IndexByte(rawURL[min(prefixLen, hostEnd):hostEnd], '%') >= 0 {
+		canonicalScheme = false
+	}
+	if canonicalScheme && parsedURL.Host != "" &&
+		parsedURL.Opaque == "" && parsedURL.User == nil && !parsedURL.OmitHost &&
+		parsedURL.RawPath == "" && parsedURL.RawFragment == "" &&
+		safeProxyURLChars(parsedURL.Host, true) &&
+		safeProxyURLChars(parsedURL.Path, false) &&
+		safeProxyURLChars(parsedURL.Fragment, false) {
+		return rawURL
+	}
+	return parsedURL.String()
+}
+
+// imageProxyCacheControl formats the max-age header. strconv.AppendFloat with
+// 'f', 0 produces exactly the same digits as fmt.Sprintf("%.0f").
+func imageProxyCacheControl(maxAge float64) string {
+	var storage [64]byte
+	buf := append(storage[:0], "public, max-age="...)
+	buf = strconv.AppendFloat(buf, maxAge, 'f', 0, 64)
+	return string(buf)
 }
 
 func isSupportedBrowserImageContentType(contentType string) bool {
@@ -50,7 +156,7 @@ func (h *ImageProxyHandler) imageProxyHandler(w http.ResponseWriter, r *http.Req
 	imageSizeLimit := settings.ImageProxySizeLimit
 	cacheTime := time.Duration(settings.ImageProxyCacheTime) * time.Second
 
-	rawURL := r.URL.Query().Get("url")
+	rawURL := imageProxyURLParam(r.URL)
 	if rawURL == "" {
 		http.Error(w, "Missing URL parameter", http.StatusBadRequest)
 		return
@@ -62,7 +168,7 @@ func (h *ImageProxyHandler) imageProxyHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	urlStr := parsedURL.String()
+	urlStr := canonicalImageProxyURL(rawURL, parsedURL)
 
 	val, ok := h.cachedImages.Get(urlStr)
 	isStale := ok && time.Since(val.lastUpdate) > cacheTime
@@ -147,14 +253,14 @@ func (h *ImageProxyHandler) imageProxyHandler(w http.ResponseWriter, r *http.Req
 
 	log.Printf("Fetched and cached: %s", urlStr)
 
-	h.serveFromCache(w, *newValue, cacheTime)
+	h.serveFromCache(w, newValue, cacheTime)
 }
 
-func (h *ImageProxyHandler) serveFromCache(w http.ResponseWriter, item lruItem, cacheTime time.Duration) {
+func (h *ImageProxyHandler) serveFromCache(w http.ResponseWriter, item *lruItem, cacheTime time.Duration) {
 	expires := item.lastUpdate.Add(cacheTime)
 	if time.Now().Before(expires) {
 		maxAge := time.Until(expires).Seconds()
-		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%.0f", maxAge))
+		w.Header().Set("Cache-Control", imageProxyCacheControl(maxAge))
 	}
 
 	w.Header().Set("Content-Type", item.contentType)
