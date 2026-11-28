@@ -131,15 +131,15 @@ func newLRUCache(capacity int) *lruCache {
 	}
 }
 
-func (c *lruCache) Get(key string) (lruItem, bool) {
+func (c *lruCache) Get(key string) (*lruItem, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	item, ok := c.items[key]
 	if !ok {
-		return lruItem{}, false
+		return nil, false
 	}
 	item.lastAccess = time.Now()
-	return *item, true
+	return item, true
 }
 
 func (c *lruCache) Set(key string, item *lruItem) {
